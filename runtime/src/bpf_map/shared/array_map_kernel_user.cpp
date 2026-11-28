@@ -55,7 +55,13 @@ bool array_map_kernel_user_impl::init_map_fd()
 	if (res < 0) {
 		SPDLOG_ERROR("Failed to get info for kernel map id {}",
 			      kernel_map_id);
-		return true;
+		// The fd cannot be validated without its info. Release it and
+		// fail initialization so every caller stops at its
+		// init_map_fd() guard, instead of driving an unvalidated fd
+		// against the constructor-sized 1-byte scratch buffer.
+		close(map_fd);
+		map_fd = -1;
+		return false;
 	}
 	_value_size = info.value_size;
 	_max_entries = info.max_entries;
