@@ -1,0 +1,10 @@
+.lake/
+.toolchains/
+.build/
+*.olean
+*.o
+*.a
+*.gb
+.DS_Store
+/tmp/
+*.log
