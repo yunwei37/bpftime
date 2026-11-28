@@ -52,6 +52,14 @@ Pure userspace implementations optimized for performance:
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
+
+`LRU_PERCPU_HASH` uses a shared key set with per-CPU values, each rounded to
+8 bytes for every possible CPU. Helpers access the current CPU; syscalls
+transfer the complete value vector. Lookup remains lock-free, and insertion
+into a full map scans preallocated recency metadata and evicts a cold key
+under an existing write stripe. Storage is allocated at map creation. The
+common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
+and `BPF_F_NO_PREALLOC` returns `EINVAL`.
 - **Map-in-maps**: array of maps
 
 Key features:
