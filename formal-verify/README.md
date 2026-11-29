@@ -23,7 +23,7 @@ access is required once the toolchains are present.
 | `BpftimeFormal/Cmpxchg.lean` | Unbounded CMPXCHG atomic return-value contract |
 | `BpftimeFormal/AxiomAudit.lean` | `#print axioms` proof that only `propext`, `Classical.choice`, `Quot.sound` are used, never `sorryAx` |
 | `negative/MemPageNegative.lean` | Negative control: removing the in-page end-bound yields a concrete cross-page counterexample |
-| `cbmc/` | Bounded CBMC models (stride, hash slot, ringbuf) with BUGGY/FIXED/ABLATED triads and verdict gates |
+| `cbmc/` | Bounded CBMC models (stride, hash slot, ringbuf, hash-map iterator invalidation) with BUGGY/FIXED/ABLATED triads and verdict gates |
 | `litmus/` | herd7 (c11_partialSC/RC11) weak-memory message-passing litmus gate |
 | `tools/` | Offline gate runners, axiom/coverage audits and toolchain resolution |
 | `docs/` | Linux kernel map/ringbuf audits and verification methodology notes |
@@ -39,12 +39,12 @@ export EBPF_VERIFY_LEAN_HOME=/path/to/lean-4.36.0-linux   # bin/lake, lib/
 export EBPF_VERIFY_CBMC_HOME=/path/to/cbmc-cbmc-6.5.0     # build/bin/cbmc
 export EBPF_VERIFY_HERD7_HOME=/path/to/toolchains         # opam/ + opam-root/
 bash tools/bootstrap_toolchains.sh   # optional, fetches public upstream builds
-bash tools/verify_all.sh             # 12-stage gate, non-zero exit on any failure
+bash tools/verify_all.sh             # 13-stage gate, non-zero exit on any failure
 ```
 
-The 12 stages cover the Lean library build, differential oracle vectors,
+The 13 stages cover the Lean library build, differential oracle vectors,
 source-level `sorry`/`admit` audit, theorem coverage completeness, axiom
-basis whitelist, the positive/negative memory gate, the three CBMC triads, and
+basis whitelist, the positive/negative memory gate, the four CBMC triads, and
 the herd7 weak-memory gate. Every theorem is unbounded (quantified over all
 naturals or all register values) unless explicitly marked as a `decide`
 point-level check.

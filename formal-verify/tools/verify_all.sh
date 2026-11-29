@@ -7,7 +7,8 @@
 #   3. source-level AxiomAudit (sorry/admit must be absent)
 #   4. Lean #print axioms audit (no sorryAx anywhere)
 #   5. Mem bv_decide positive/negative gate
-#   6. the three CBMC bounded-model triad gates (stride, hash slot, ringbuf)
+#   6. the four CBMC bounded-model triad gates (stride, hash slot, ringbuf,
+#      hash-map iterator invalidation)
 #
 # No network, no native codegen (the Lean VM path avoids the glibc-clang issue).
 set -u
@@ -45,10 +46,11 @@ stage "Mem bv_decide gate"        bash tools/run_mem_gate.sh
 stage "CBMC stride triad"         bash cbmc/run_stride_cbmc.sh
 stage "CBMC hash-slot triad"      bash cbmc/run_hash_slot_cbmc.sh
 stage "CBMC ringbuf triad"        bash cbmc/run_ringbuf_cbmc.sh
+stage "CBMC hash-iterator triad"  bash cbmc/run_hash_iterator_cbmc.sh
 stage "herd7 weak-memory MP gate"  bash litmus/run_herd7_mp.sh
 
 if [ "$FAILED" -ne 0 ]; then
   echo "verification gate FAILED" >&2
   exit 1
 fi
-echo "12/12 ebpf-verify verification stages passed"
+echo "13/13 ebpf-verify verification stages passed"
