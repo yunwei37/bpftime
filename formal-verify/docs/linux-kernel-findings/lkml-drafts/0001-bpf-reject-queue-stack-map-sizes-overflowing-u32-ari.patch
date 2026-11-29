@@ -1,0 +1,47 @@
+From 494dfc175642f6d473359232a9511a89eb4e84c7 Mon Sep 17 00:00:00 2001
+From: FV DRAFT - DO NOT SEND <fv-draft@example.invalid>
+Date: Sun, 29 Nov 2026 09:25:45 +0800
+Subject: [PATCH] bpf: reject queue/stack map sizes overflowing u32 arithmetic
+
+DRAFT ONLY - NOT SENT (see formal-verify/docs/linux-kernel-findings/lkml-drafts/README.md).
+
+queue_stack_map_alloc stores (max_entries + 1) into the u32 field
+qs->size: for max_entries == U32_MAX it truncates to zero, so the ring
+appears permanently full and pushes/pops fail or only ever touch
+elements[0]. Element addressing additionally multiplies two u32 values
+(head/tail * value_size), which wraps modulo 2^32 once the product
+exceeds U32_MAX and lands on the wrong in-allocation offset, corrupting
+data inside the caller's own map.
+
+Reject the creation when max_entries >= U32_MAX / value_size so the
+product cannot reach the 32-bit wrap threshold. The condition requires
+CAP_BPF/CAP_SYS_ADMIN and multi-GiB vmalloc space, so impact is limited
+to functional failure and self-inflicted in-map data corruption.
+
+Signed-off-by: FV DRAFT <fv-draft@example.invalid>
+---
+ kernel/bpf/queue_stack_maps.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/kernel/bpf/queue_stack_maps.c b/kernel/bpf/queue_stack_maps.c
+index 6e8b18c32..d7fad69ea 100644
+--- a/kernel/bpf/queue_stack_maps.c
++++ b/kernel/bpf/queue_stack_maps.c
+@@ -59,6 +59,14 @@ static int queue_stack_map_alloc_check(union bpf_attr *attr)
+ 		 */
+ 		return -E2BIG;
+ 
++	/* Reject sizes where max_entries * value_size approaches 32-bit
++	 * overflow: qs->size is a u32 (max_entries + 1 truncates to zero
++	 * at U32_MAX) and head/tail element offsets multiply two u32s and
++	 * wrap modulo 2^32, corrupting in-map data.
++	 */
++	if (attr->max_entries >= U32_MAX / attr->value_size)
++		return -E2BIG;
++
+ 	return 0;
+ }
+ 
+-- 
+2.29.2
+
