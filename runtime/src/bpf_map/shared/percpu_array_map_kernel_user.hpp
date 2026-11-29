@@ -17,9 +17,10 @@ class percpu_array_map_kernel_user_impl {
 	uint32_t _value_size;
 	uint32_t _max_entries;
 	int kernel_map_fd = -1;
+	bool map_fd_initialized = false;
 	int kernel_map_id;
     int ncpu;
-	void init_map_fd();
+	bool init_map_fd();
 	bytes_vec value_data;
 
     public:

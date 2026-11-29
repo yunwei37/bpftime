@@ -9,33 +9,46 @@
 #include <bpf_map/shared/percpu_array_map_kernel_user.hpp>
 #include <linux/bpf.h>
 #include "platform_utils.hpp"
+#include <unistd.h>
 namespace bpftime
 {
-void percpu_array_map_kernel_user_impl::init_map_fd()
+bool percpu_array_map_kernel_user_impl::init_map_fd()
 {
+	if (map_fd_initialized) {
+		return kernel_map_fd >= 0;
+	}
+	map_fd_initialized = true;
 	kernel_map_fd = bpf_map_get_fd_by_id(kernel_map_id);
 	if (kernel_map_fd < 0) {
 		SPDLOG_ERROR(
 			"Failed to retrive kernel map fd by kernel map id: {}",
-			kernel_map_fd);
-		return;
+			kernel_map_id);
+		return false;
 	}
-	bpf_map_info map_info;
+	bpf_map_info map_info = {};
 	uint32_t sz = sizeof(map_info);
 	if (int err = bpf_obj_get_info_by_fd(kernel_map_fd, &map_info, &sz);
 	    err < 0) {
 		SPDLOG_ERROR(
 			"Failed to get map detail of kernel map fd {}, err={}",
 			kernel_map_fd, err);
-		return;
+		// The fd cannot be validated without its info. Release it and
+		// fail initialization so no operation drives an unvalidated fd
+		// against the constructor-sized one-byte scratch buffer.
+		close(kernel_map_fd);
+		kernel_map_fd = -1;
+		return false;
 	}
 	_value_size = map_info.value_size;
 	_max_entries = map_info.max_entries;
 	// The kernel writes each possible CPU's value rounded up to 8 bytes.
 	value_data.resize(((_value_size + 7U) & ~7U) * ncpu);
+	return true;
 }
 void *percpu_array_map_kernel_user_impl::elem_lookup(const void *key)
 {
+	if (!init_map_fd())
+		return nullptr;
 	int err = bpf_map_lookup_elem(kernel_map_fd, key,
 				      (void *)value_data.data());
 	if (err < 0) {
@@ -51,17 +64,23 @@ long percpu_array_map_kernel_user_impl::elem_update(const void *key,
 						    const void *value,
 						    uint64_t flags)
 {
+	if (!init_map_fd())
+		return -1;
 	return bpf_map_update_elem(kernel_map_fd, key, value, flags);
 }
 
 long percpu_array_map_kernel_user_impl::elem_delete(const void *key)
 {
+	if (!init_map_fd())
+		return -1;
 	return bpf_map_delete_elem(kernel_map_fd, key);
 }
 
 int percpu_array_map_kernel_user_impl::map_get_next_key(const void *key,
 							void *next_key)
 {
+	if (!init_map_fd())
+		return -1;
 	return bpf_map_get_next_key(kernel_map_fd, key, next_key);
 }
 percpu_array_map_kernel_user_impl::percpu_array_map_kernel_user_impl(
@@ -76,5 +95,8 @@ percpu_array_map_kernel_user_impl::percpu_array_map_kernel_user_impl(
 }
 percpu_array_map_kernel_user_impl::~percpu_array_map_kernel_user_impl()
 {
+	if (kernel_map_fd >= 0) {
+		close(kernel_map_fd);
+	}
 }
 } // namespace bpftime
