@@ -1,0 +1,20 @@
+C MP_release_acquire
+
+(* Message-passing, FIXED release/acquire. The llvmbpf fix raises atomic
+ * ordering Monotonic -> SequentiallyConsistent; release/acquire already
+ * supplies the visibility edge (SC is stronger). Observing f=1 then implies
+ * x=1 is visible, so r1=1, r2=0 must be FORBIDDEN. *)
+
+{ int x; int f; }
+
+P0 (int* x, int* f) {
+  atomic_store_explicit(x, 1, memory_order_release);
+  atomic_store_explicit(f, 1, memory_order_release);
+}
+
+P1 (int* x, int* f) {
+  int r1 = atomic_load_explicit(f, memory_order_acquire);
+  int r2 = atomic_load_explicit(x, memory_order_acquire);
+}
+
+exists (1:r1=1 /\ 1:r2=0)

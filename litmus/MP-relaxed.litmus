@@ -1,0 +1,19 @@
+C MP_relaxed
+
+(* Message-passing, BUGGY/monotonic. Mirrors smt_atomic_ordering_litmus.py:
+ * relaxed-only accesses give no release/acquire edge, so f=1 may be observed
+ * while the earlier x=1 store is still invisible: r1=1, r2=0 is ALLOWED. *)
+
+{ int x; int f; }
+
+P0 (int* x, int* f) {
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+  atomic_store_explicit(f, 1, memory_order_relaxed);
+}
+
+P1 (int* x, int* f) {
+  int r1 = atomic_load_explicit(f, memory_order_relaxed);
+  int r2 = atomic_load_explicit(x, memory_order_relaxed);
+}
+
+exists (1:r1=1 /\ 1:r2=0)
