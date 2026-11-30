@@ -404,3 +404,9 @@ operands are related but distinct integer types (e.g. `uint64_t` =
 `unsigned long long` vs `size_t` = `unsigned long`), while libstdc++ accepts
 them. Cast both operands to the same type explicitly at the call site instead
 of relying on implicit conversion.
+
+### Rejected map-in-map updates
+
+The syscall server releases its process-local reference mutex before cleaning up
+a rejected update's temporary inner descriptor. Native close can then pass through
+the seccomp notification worker, while the caller receives the update's saved errno.
