@@ -6,6 +6,7 @@
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
 #include <algorithm>
+#include <sys/uio.h>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
