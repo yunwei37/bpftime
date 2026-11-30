@@ -404,3 +404,15 @@ operands are related but distinct integer types (e.g. `uint64_t` =
 `unsigned long long` vs `size_t` = `unsigned long`), while libstdc++ accepts
 them. Cast both operands to the same type explicitly at the call site instead
 of relying on implicit conversion.
+
+### Current cgroup identity
+
+On Linux, `bpf_get_current_cgroup_id` resolves the cgroup-v2 path from
+`/proc/self/cgroup` and the directory inode under `/sys/fs/cgroup` on its first
+lookup. Its process-wide atomic snapshot is shared by threads and cleared in
+the fork child. Unlike the kernel's per-call task lookup, moving the process or
+one of its threads to another cgroup after publication leaves the old ID until
+fork or exec. Concurrent cold lookups may race, with the first publication
+winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
+unavailable fork reset returns zero; failed lookup is cached until fork/exec.
+Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
