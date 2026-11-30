@@ -49,7 +49,8 @@ std::map<std::string, std::string> parse_fields(const std::string &output)
 }
 
 child_result run_map_helper(const char *mode, const char *shm_name,
-			    const char *log_output = "/dev/null")
+			    const char *log_output = "/dev/null",
+			    bool seccomp = false)
 {
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
@@ -67,6 +68,9 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 		    unsetenv("SPDLOG_LEVEL") != 0 ||
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
+			_exit(126);
+		if ((seccomp ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
+			       unsetenv("BPFTIME_GO_SECCOMP")) != 0)
 			_exit(126);
 		execl(BPFTIME_MAP_SYSCALL_TEST_HELPER,
 		      BPFTIME_MAP_SYSCALL_TEST_HELPER, mode, nullptr);
@@ -133,6 +137,21 @@ TEST_CASE("intercepted PERF_EVENT_IOC_SET_BPF returns zero on success",
 
 	REQUIRE(result.status == 0);
 	REQUIRE(field(result.fields, "set_bpf_ret") == 0);
+}
+
+TEST_CASE("Rootless file logger closes after shared memory teardown",
+	  "[map_syscall][logging]")
+{
+	const std::string shm_name = shm_name_for("logger-teardown");
+	for (bool seccomp : { false, true }) {
+		auto result = run_map_helper("null-attr", shm_name.c_str(),
+					     "/dev/null", seccomp);
+		remove(("/dev/shm/" + shm_name).c_str());
+
+		REQUIRE(result.status == 0);
+		REQUIRE(field(result.fields, "sized_ret") == -1);
+		REQUIRE(field(result.fields, "sized_errno") == EFAULT);
+	}
 }
 
 TEST_CASE("intercepted lookup preserves the backend errno", "[map_syscall]")
