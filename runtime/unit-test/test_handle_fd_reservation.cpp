@@ -307,4 +307,36 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}
 }
+
+TEST_CASE("iterator creation validates userspace requests before kernel policy",
+	  "[syscall-server][iterator]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	union bpf_attr attr {};
+	attr.iter_create.link_fd = UINT32_MAX;
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(attr)) == -1);
+	REQUIRE(errno == EBADF);
+	attr.iter_create.flags = 1;
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(attr)) == -1);
+	REQUIRE(errno == EINVAL);
+	// Bytes outside the supplied prefix are zero in the kernel request.
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(uint32_t)) == -1);
+	REQUIRE(errno == EBADF);
+	attr.iter_create.flags = 0;
+	reinterpret_cast<unsigned char *>(&attr)[8] = 1;
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(attr)) == -1);
+	REQUIRE(errno == EINVAL);
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE,
+				reinterpret_cast<union bpf_attr *>(1), 8) == -1);
+	REQUIRE(errno == EFAULT);
+	int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	REQUIRE(fd >= 3);
+	attr = {};
+	attr.iter_create.link_fd = fd;
+	REQUIRE(ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(attr)) == -1);
+	REQUIRE(errno == EINVAL);
+	REQUIRE(close(fd) == 0);
+}
+
 #endif

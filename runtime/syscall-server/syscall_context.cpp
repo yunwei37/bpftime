@@ -1095,6 +1095,41 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				orig_close_fn(reserved_fd);
 			return id;
 		}
+	case BPF_ITER_CREATE: {
+		if (run_with_kernel || size > sizeof(*attr))
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr, (long)size);
+		// Match the kernel's zero-padded prefix and CHECK_ATTR tail.
+		union bpf_attr request {};
+		iovec local{ &request, size }, remote{ attr, size };
+		if (size && orig_syscall_fn(SYS_process_vm_readv, getpid(),
+					 &local, 1UL, &remote, 1UL, 0UL) !=
+				    static_cast<long>(size)) {
+			errno = EFAULT;
+			return -1;
+		}
+		const auto *bytes = reinterpret_cast<const unsigned char *>(&request);
+		constexpr size_t end = offsetof(union bpf_attr, iter_create.flags) +
+				       sizeof(request.iter_create.flags);
+		if (request.iter_create.flags ||
+		    std::any_of(bytes + end, bytes + sizeof(request),
+				[](unsigned char byte) { return byte != 0; })) {
+			errno = EINVAL;
+			return -1;
+		}
+		int fd = static_cast<int>(request.iter_create.link_fd);
+		if (orig_syscall_fn(SYS_fcntl, fd, F_GETFD) < 0)
+			return -1;
+		auto *manager = shm_holder.global_shared_memory.get_manager();
+		auto *link = manager && manager->is_allocated(fd) ?
+			std::get_if<bpf_link_handler>(&manager->get_handler(fd)) :
+			nullptr;
+		// bpf_iter_new_fd accepts an iterator link. Callback execution
+		// is the next capability on this path.
+		errno = link && link->args.attach_type == BPF_TRACE_ITER ?
+				EOPNOTSUPP : EINVAL;
+		return -1;
+	}
 	case BPF_LINK_CREATE: {
 		auto prog_fd = attr->link_create.prog_fd;
 		auto target_fd = attr->link_create.target_fd;
