@@ -140,7 +140,7 @@ theorem lease_hits_available_preferred_slot (available : Availability)
     simp [probe, hv]
   unfold tryLease
   have hc : count ≠ 0 := by omega
-  rw [if_neg hc]
+  simp [hc]
   have := hfirst (preferred % count) 0 (count - 1) hpos
       (by simpa using hfree)
   have hsum : (count - 1) + 1 = count := by omega
