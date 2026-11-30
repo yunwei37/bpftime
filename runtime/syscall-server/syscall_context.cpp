@@ -5,6 +5,7 @@
  */
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include <algorithm>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -271,7 +272,18 @@ void syscall_context::load_config_from_env()
 namespace {
 struct system_analysis_compat_value {
 	uint64_t address;
-	uint32_t pid;
+	uint32_t requester; // pid
+	int32_t error;
+	uint8_t code[128];
+};
+
+// The OpenTelemetry eBPF profiler's layout since its "guard system analysis
+// requests by tid" change (#2147): the requester is the thread, and the
+// request also carries the read size.
+struct system_analysis_tid_value {
+	uint64_t address;
+	uint32_t size;
+	uint32_t requester; // tid
 	int32_t error;
 	uint8_t code[128];
 };
@@ -296,23 +308,10 @@ unsigned long resolve_system_analysis_ptregs_offset(const char *offset_text)
 	return offset;
 }
 
-void maybe_complete_system_analysis(int map_fd, void *value)
+template <typename analysis_value>
+void complete_system_analysis(analysis_value *analysis, int saved_errno)
 {
-	// Kernel mode runs the real BPF program and reads kernel memory itself.
-	if (getenv("BPFTIME_RUN_WITH_KERNEL") != nullptr)
-		return;
-	bpftime::bpf_map_attr map_attr;
-	const char *map_name = nullptr;
-	bpftime::bpf_map_type map_type;
-	int saved_errno = errno;
-	if (bpftime_map_get_info(map_fd, &map_attr, &map_name, &map_type) < 0 ||
-	    map_name == nullptr || strcmp(map_name, "system_analysis") != 0 ||
-	    map_attr.value_size < sizeof(system_analysis_compat_value)) {
-		errno = saved_errno;
-		return;
-	}
-	auto *analysis = static_cast<system_analysis_compat_value *>(value);
-	if (analysis->pid == 0) {
+	if (analysis->requester == 0) {
 		errno = saved_errno;
 		return;
 	}
@@ -333,7 +332,7 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 #endif
 		analysis->address = 0;
 		analysis->error = 0;
-		analysis->pid = 0;
+		analysis->requester = 0;
 		errno = saved_errno;
 	};
 #if defined(__x86_64__)
@@ -384,8 +383,34 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 	memcpy(analysis->code, &stack_base, sizeof(stack_base));
 	analysis->address = stack_base + offset;
 	analysis->error = 0;
-	analysis->pid = 0;
+	analysis->requester = 0;
 	errno = saved_errno;
+}
+
+void maybe_complete_system_analysis(int map_fd, void *value)
+{
+	// Kernel mode runs the real BPF program and reads kernel memory itself.
+	if (getenv("BPFTIME_RUN_WITH_KERNEL") != nullptr)
+		return;
+	bpftime::bpf_map_attr map_attr;
+	const char *map_name = nullptr;
+	bpftime::bpf_map_type map_type;
+	int saved_errno = errno;
+	if (bpftime_map_get_info(map_fd, &map_attr, &map_name, &map_type) < 0 ||
+	    map_name == nullptr || strcmp(map_name, "system_analysis") != 0 ||
+	    map_attr.value_size < sizeof(system_analysis_compat_value)) {
+		errno = saved_errno;
+		return;
+	}
+	// The value size tells the two layouts apart (144 and 152 bytes).
+	if (map_attr.value_size >= sizeof(system_analysis_tid_value))
+		complete_system_analysis(
+			static_cast<system_analysis_tid_value *>(value),
+			saved_errno);
+	else
+		complete_system_analysis(
+			static_cast<system_analysis_compat_value *>(value),
+			saved_errno);
 }
 } // namespace
 
@@ -462,6 +487,11 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
 		return bpftime_map_update_elem(fd, key, value, flags);
 	}
+	// The kernel checks fd-array flags before resolving the inner map fd.
+	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS && flags) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	const int inner_fd = *static_cast<const int *>(value);
 	if (!bpftime_is_map_fd(inner_fd)) {
@@ -474,10 +504,14 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	std::string owned_key(static_cast<const char *>(key), attr.key_size);
 	int replaced_fd = -1;
 	{
-		std::lock_guard lock(map_in_map_refs_mutex);
+		std::unique_lock lock(map_in_map_refs_mutex);
 		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 		if (result < 0) {
+			const int update_errno = errno;
+			// Native close can re-enter through the seccomp worker.
+			lock.unlock();
 			release_owned_map_fd(owned_fd);
+			errno = update_errno;
 			return result;
 		}
 		auto &refs = map_in_map_refs[fd];
@@ -1028,6 +1062,75 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value);
 	}
+	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
+		if (run_with_kernel) {
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr,
+					       (long)size);
+		}
+		// The kernel's contract: batch.count reports how many elements
+		// were processed, an update batch stops at the first failing
+		// element, and a drain that runs out of elements before count
+		// fails with ENOENT. A drain starts from the first key still
+		// present, since every key it took is deleted: the position
+		// lives in the map itself and in_batch/out_batch stay unused.
+		auto &batch = attr->batch;
+		bpftime::bpf_map_attr map_attr{};
+		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
+					 nullptr) < 0)
+			return -1;
+		const size_t key_size = map_attr.key_size;
+		const size_t value_size =
+			bpftime_map_value_size_from_syscall(batch.map_fd);
+		auto *keys = (char *)(uintptr_t)batch.keys;
+		auto *values = (char *)(uintptr_t)batch.values;
+		const uint32_t want = batch.count;
+		uint32_t done = 0;
+		if (cmd == BPF_MAP_UPDATE_BATCH) {
+			for (; done < want; done++) {
+				if (handle_map_update(batch.map_fd,
+						      keys + done * key_size,
+						      values + done * value_size,
+						      batch.elem_flags) < 0)
+					break;
+			}
+			batch.count = done;
+			return done == want ? 0 : -1;
+		}
+		// The kernel's hash drain rejects batch.flags; its generic
+		// update batch above leaves it unchecked.
+		if (batch.flags != 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		// Walk up to count keys into the caller's buffer, then take
+		// each value out; a key removed in between is skipped.
+		uint32_t walked = 0;
+		const char *prev = nullptr;
+		for (; walked < want; walked++) {
+			char *key = keys + walked * key_size;
+			if (bpftime_map_get_next_key(batch.map_fd, prev, key) != 0)
+				break;
+			prev = key;
+		}
+		for (uint32_t i = 0; i < walked; i++) {
+			char *key = keys + i * key_size;
+			if (bpftime_map_lookup_and_delete_elem(
+				    batch.map_fd, key,
+				    values + done * value_size) != 0)
+				continue;
+			if (i != done)
+				memcpy(keys + done * key_size, key, key_size);
+			done++;
+		}
+		batch.count = done;
+		if (walked < want) {
+			errno = ENOENT;
+			return -1;
+		}
+		return 0;
+	}
 	case BPF_MAP_GET_NEXT_KEY: {
 		SPDLOG_DEBUG("Getting next key for map {}, key={:x}",
 			     attr->map_fd, (uintptr_t)attr->key);
@@ -1371,6 +1474,20 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			reserved_fd, cpu, attr->sample_type, attr->config);
 		if (fd < 0)
 			orig_close_fn(reserved_fd);
+		else {
+			shm_write_window_guard window(shm_holder.global_shared_memory);
+			const auto &handler = std::get<bpf_perf_event_handler>(
+				shm_holder.global_shared_memory.get_handler(fd));
+			auto event = std::get<software_perf_event_shared_ptr>(handler.data);
+			event->pid = pid;
+			event->sample_interval = attr->sample_period;
+			event->frequency = attr->freq;
+			event->inherit = attr->inherit;
+			event->mmap = attr->mmap;
+			event->mmap2 = attr->mmap2;
+			event->sample_id_all = attr->sample_id_all;
+			event->enabled.store(!attr->disabled, std::memory_order_release);
+		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {

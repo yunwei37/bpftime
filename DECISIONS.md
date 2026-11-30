@@ -17,6 +17,12 @@ Newest first. Read before starting a change. A pull request that reverses an ent
   > 不是, 我说的是注入 .so, 其他都不用 ptrace
   >
   > loader 和 agent 都是用 ptrace 注入 .so, 如果 LD PRELOAD buwork
+- **2026-11-28: rootless seccomp USER_NOTIF native pass-through semantics for ordinary syscalls** (syscall-server scope, `BPFTIME_GO_SECCOMP=1`, PR #1015). The `LD_PRELOAD` hot-path "Four Zeros" rules do not apply: the 2026-11-26 entry below states the syscall server is out of their scope. Recorded behaviour:
+  1. ordinary syscalls answer `SECCOMP_USER_NOTIF_FLAG_CONTINUE` and run in the kernel; only fake-fd, map-files, tracefs and synthetic-FS syscalls stay emulated;
+  2. the native/emulated classification reads the target's argument memory once and is best-effort across the seccomp_unotify(2) TOCTOU window — same process, not a security boundary;
+  3. an unprivileged `prlimit64(..., RLIMIT_MEMLOCK, ...)` raise that the kernel rejects with `EPERM` is reported as success while `old_limit` is filled by a native read; no other `prlimit64` operation is rewritten;
+  4. indefinite `epoll_wait`/`epoll_pwait` is emulated in 1 ms slices; when another notification is queued, the slice loop peeks the listener with a zero-timeout `poll()` and returns `-EINTR`, so the fixed eight-worker pool cannot be exhausted by waiters (epoll callers already handle `EINTR`; the retried wait re-enters the filter).
+  Mechanism discussion and the review findings this entry closes live in the #1015 review thread. Maintainer agreement under the #950 new-mechanism rule is still due on this entry; the AI patrol review is recorded evidence, not that agreement.
 
 - **2026-11-27: one shared-memory slot per CPU, leased lazily across the outermost `bpftime_prog_exec`, borrowing the next free slot when a preempted holder has it** (#1028; supersedes the 2026-11-27 `#1001` lock-free `PERCPU_ARRAY` entry below and registers `bpftime_vcpu_locks` in L1 of `robust_shm_mutex.hpp`).
   - **Problem.** Userspace cannot disable kernel preemption like `preempt_disable()`. An unguarded per-CPU slot lets a timer-preempted thread and the incoming thread on the same core clobber multi-tail-call `PERCPU_ARRAY` scratch state, such as 16 KB stack-unwinder records.
@@ -124,6 +130,9 @@ Newest first. Read before starting a change. A pull request that reverses an ent
   > alpohaseed merlin
   >
   > 帮忙修掉
+
+- **2026-11-26: one-time `/proc/self/ns/pid` `stat` in `bpf_get_ns_current_pid_tgid` with failure sentinel** (#996). `bpf_get_ns_current_pid_tgid` may issue a single `stat("/proc/self/ns/pid")` per process (and after `fork()`) on its first call, caching `(st_dev, st_ino)` on success and a sentinel inode (`UINT64_MAX`) on failure while preserving `errno`, so steady-state calls and sandboxes without `/proc` issue zero syscalls.
+  > stat每次调用都会重试失败的操作stat。例如，如果在一个没有 `setup` 的沙箱环境中调用失败/proc，bpftime_cached_pidns_ino则 `setup` 保持为 0，并且之后的每次调用都会stat在返回之前再次发出-EINVAL`setup`。这会导致每次辅助函数调用都执行一次系统调用。可以缓存失败信息，例如通过存储一个哨兵 inode，这样后续调用-EINVAL就不会执行系统调用。做一下，然后可以
 
 - **2026-11-26: compile-time shared-memory type gate and split series for per-process handle tables** (#959, #987). Objects placed in `boost::interprocess::managed_shared_memory` go through `bpftime::shm_construct` / `bpftime::shm_find_or_construct` (`runtime/include/bpftime_shm_safe.hpp`), where `shm_safe_type<T>` enforces at compile time: no `virtual` functions/destructors or `vptr`, no raw/member pointers (`mmap` addresses, `CUcontext`/`CUstream` handles, host strings), no C++ references, and no process-local STL heap containers or `std::mutex`; SHM constructors take a non-copyable `shm_init_ctx` instead of storing `managed_shared_memory &`. Plain `int` OS file descriptors (`map_fd`, `pfd`) are forbidden in SHM by review rule. Per single-responsibility and anti-over-engineering rules, the work lands as a 3-PR series without speculative metaprogramming or open-addressed hash tables: (a) `#987` for the minimal compile-time gate, `shm_init_ctx`, removal of the 7 `virtual` map destructors, and `uintptr_t` CUDA response layout; (b) CPU kernel-user maps moved to a load-time-`pthread_atfork`, O(1) direct-indexed `.bss` slot table; (c) GPU/CUDA maps and `bpf_attach_ctx_cuda` separated for GPU CI.
   > 创建进程局部引用 这个事情 在 bpftime 里面要不要规定一下? 是不是很多问题来源于?

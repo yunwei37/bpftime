@@ -151,6 +151,8 @@ if(UNIX AND NOT APPLE)
     add_executable(bpftime-agent-dlopen-helper
         assets/agent_dlopen_helper.c)
     target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
+    # Finds the target library next to it by bare name, as many plugins do.
+    set_target_properties(bpftime-agent-dlopen-helper PROPERTIES BUILD_RPATH "$ORIGIN")
     add_library(bpftime-agent-dlopen-target SHARED
         assets/agent_dlopen_target.c)
     set_property(TARGET bpftime-agent-dlopen-target PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -200,6 +202,7 @@ if(UNIX AND NOT APPLE)
             assets/seccomp_fastpath_helper.c)
         set_property(TARGET bpftime-seccomp-fastpath-test-helper
                      PROPERTY C_STANDARD 11)
+        target_link_libraries(bpftime-seccomp-fastpath-test-helper PRIVATE pthread)
         add_dependencies(bpftime_runtime_tests
             bpftime-seccomp-fastpath-test-helper)
         set(_seccomp_fastpath_helper_expr

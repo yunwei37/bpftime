@@ -42,6 +42,11 @@ The main runtime API provides C interfaces for:
 - Event attachment: `bpftime_uprobe_create()`, `bpftime_link_create()`
 - Shared memory: `bpftime_initialize_global_shm()`, JSON import/export
 
+Userspace tail calls retain a caller-supplied context larger than 64 bytes,
+including the remaining extent of an interior alias. Targets share that memory,
+so their context writes reach the caller. Short contexts retain the 64-byte
+zero-padded copy; program-built replacement contexts retain their 64-byte copy.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:
@@ -52,7 +57,18 @@ Pure userspace implementations optimized for performance:
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
-- **Map-in-maps**: array of maps
+- **Map-in-maps**: array of maps. Array-of-maps updates accept `BPF_ANY`;
+  nonzero update flags return `EINVAL` before changing the stored inner map.
+
+`LRU_PERCPU_HASH` uses a shared key set with per-CPU values, each rounded to
+8 bytes for every possible CPU. Helpers access the current CPU; syscalls
+transfer the complete value vector. Lookup remains lock-free, and insertion
+into a full map scans preallocated recency metadata and evicts a cold key
+under an existing write stripe. Storage is allocated at map creation. The
+common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
+and `BPF_F_NO_PREALLOC` returns the kernel `ENOTSUPP` value (524).
+Syscall read/write restrictions are enforced while helpers retain program
+access. Creation validates padded value and storage dimensions.
 
 Key features:
 - Zero-copy operations via shared memory
@@ -192,6 +208,13 @@ thread caches the translation on its first call; later calls do no procfs I/O
 or identity syscalls. A forked child refills the cache. If registering the
 fork handler fails, each call resolves the identity directly instead.
 
+`bpf_get_ns_current_pid_tgid` answers for the traced process's own PID
+namespace: it compares `dev` and `ino` with `stat("/proc/self/ns/pid")`, read
+once per process, and reports the namespace-local IDs, `getpid()` and
+`gettid()`; the `BPFTIME_HOST_PROCFS` translation applies to
+`bpf_get_current_pid_tgid` only. Any other namespace fails with `-EINVAL`
+and zeroes the output, as in the kernel.
+
 ### Performance Optimization
 
 1. **Map Selection**
@@ -222,6 +245,15 @@ fork handler fails, each call resolves the identity directly instead.
    - Use system tracing tools on agent library
    - Monitor syscall interception
    - Profile map operations
+
+## NUMA node helper
+
+On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) reads the running CPU's
+NUMA node through `__vdso_getcpu`. Helper-group setup walks the dynamic symbol
+table of the vDSO image named by `AT_SYSINFO_EHDR` (no `dlopen()`, no added
+library), and registers the helper when the symbol is present. Each call runs
+entirely in userspace and preserves `errno`; the value follows CPU migration
+and kernel topology.
 
 ## Synthetic task helpers
 
@@ -445,3 +477,8 @@ executable resolves again. Concurrent cold lookups may race, with the first publ
 winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
 unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
 Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+### Rejected map-in-map updates
+
+The syscall server releases its process-local reference mutex before cleaning up
+a rejected update's temporary inner descriptor. Native close can then pass through
+the seccomp notification worker, while the caller receives the update's saved errno.

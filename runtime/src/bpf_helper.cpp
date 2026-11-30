@@ -20,7 +20,9 @@
 #include <pthread.h>
 #elif __linux__
 #include <pthread.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
@@ -50,6 +52,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <ctime>
+#include <sys/stat.h>
 #include <filesystem>
 #include "bpftime.hpp"
 #include "bpftime_shm.hpp"
@@ -463,9 +466,22 @@ static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
 
+#if __linux__
+constexpr uint64_t BPFTIME_PIDNS_INO_UNAVAILABLE = UINT64_MAX;
+// This process's PID namespace as stat(2) reports /proc/self/ns/pid, filled by
+// the first bpf_get_ns_current_pid_tgid call (or BPFTIME_PIDNS_INO_UNAVAILABLE
+// if /proc/self/ns/pid is unavailable, so failed lookups are not retried).
+static std::atomic<uint64_t> bpftime_cached_pidns_dev{ 0 };
+static std::atomic<uint64_t> bpftime_cached_pidns_ino{ 0 };
+#endif
+
 static void bpftime_refresh_cached_identity_in_child()
 {
 	bpftime_cached_tgid = getpid();
+#if __linux__
+	// A child forked after unshare(CLONE_NEWPID) lives in the new namespace.
+	bpftime_cached_pidns_ino.store(0, std::memory_order_relaxed);
+#endif
 	bpftime_prng_state = 0;
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
@@ -584,6 +600,67 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 }
 
+// bpf_get_ns_current_pid_tgid(dev, ino, nsdata, size) reports the calling pid
+// and tgid as seen in the PID namespace identified by (dev, ino). bpftime runs
+// inside the traced process, so it answers for that process's own namespace;
+// any other (dev, ino) fails with -EINVAL and zeroes nsdata, as the kernel does
+// on a namespace mismatch. The namespace is read once per process.
+uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
+					 uint64_t nsdata, uint64_t size,
+					 uint64_t)
+{
+	struct pidns_info {
+		uint32_t pid;
+		uint32_t tgid;
+	};
+	auto *info = reinterpret_cast<pidns_info *>((uintptr_t)nsdata);
+	if (info == nullptr)
+		return (uint64_t)(int64_t)-EINVAL;
+	if (size != sizeof(pidns_info)) {
+		memset(info, 0, size);
+		return (uint64_t)(int64_t)-EINVAL;
+	}
+#if __linux__
+	uint64_t ns_ino =
+		bpftime_cached_pidns_ino.load(std::memory_order_acquire);
+	if (ns_ino == 0) {
+		int saved_errno = errno;
+		struct stat st {};
+		if (stat("/proc/self/ns/pid", &st) == 0 && st.st_ino != 0 &&
+		    (uint64_t)st.st_ino != BPFTIME_PIDNS_INO_UNAVAILABLE) {
+			bpftime_cached_pidns_dev.store(
+				st.st_dev, std::memory_order_relaxed);
+			ns_ino = st.st_ino;
+		} else {
+			ns_ino = BPFTIME_PIDNS_INO_UNAVAILABLE;
+		}
+		bpftime_cached_pidns_ino.store(ns_ino,
+					       std::memory_order_release);
+		errno = saved_errno;
+	}
+	if (ns_ino == BPFTIME_PIDNS_INO_UNAVAILABLE || ino != ns_ino ||
+	    dev != bpftime_cached_pidns_dev.load(std::memory_order_relaxed)) {
+		memset(info, 0, sizeof(*info));
+		return (uint64_t)(int64_t)-EINVAL;
+	}
+	// The namespace-local ids are the cached getpid()/gettid() values (the
+	// BPFTIME_HOST_PROCFS translation belongs to bpf_get_current_pid_tgid);
+	// this call fills the thread's cache.
+	(void)bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	if (bpftime_identity_atfork_status != 0) {
+		info->tgid = (uint32_t)getpid();
+		info->pid = (uint32_t)syscall(SYS_gettid);
+		return 0;
+	}
+	info->tgid = (uint32_t)bpftime_cached_tgid;
+	info->pid = (uint32_t)bpftime_cached_tid;
+	return 0;
+#else
+	memset(info, 0, sizeof(*info));
+	return (uint64_t)(int64_t)-EOPNOTSUPP;
+#endif
+}
+
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
 	defined(BPFTIME_BUILD_WITH_LIBBPF)
 // Byte offset of member `name` in struct/union `type_id`, looking through
@@ -696,8 +773,8 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 }
 #endif
 
-uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
-				  uint64_t)
+static inline __attribute__((always_inline)) uint64_t current_task_with_tpbase(
+	[[maybe_unused]] uint64_t thread_pointer_value)
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	// Keep the per-thread task storage on the heap through a pthread key
@@ -739,11 +816,25 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			       SIZE_MAX;
 	}();
 	if (tpbase_offset != SIZE_MAX) {
-		void *thread_pointer = __builtin_thread_pointer();
+		void *thread_pointer = (void *)(uintptr_t)thread_pointer_value;
 		memcpy(task + tpbase_offset, &thread_pointer,
 		       sizeof(thread_pointer));
 	}
 	return (uint64_t)(uintptr_t)task;
+#else
+	return 0;
+#endif
+}
+
+uint64_t bpftime_get_current_task_with_tpbase(uint64_t thread_pointer_value)
+{
+	return current_task_with_tpbase(thread_pointer_value);
+}
+
+uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	return current_task_with_tpbase((uintptr_t)__builtin_thread_pointer());
 #else
 	return 0;
 #endif
@@ -1269,10 +1360,25 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 
 		char context[64];
-		bpftime_prepare_tail_call_context(context, ctx);
+		void *next_context = context;
+		size_t next_size = sizeof(context);
+		// Preserve complete register contexts and their writes across
+		// userspace tail calls. The exec metadata bounds interior aliases;
+		// short and program-built contexts keep the existing padded copy.
+		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
+			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
+			if (ctx >= begin && ctx - begin < entry->size) {
+				const size_t remaining = entry->size - (ctx - begin);
+				if (remaining > sizeof(context)) {
+					next_context = reinterpret_cast<void *>(ctx);
+					next_size = remaining;
+				}
+			}
+		}
+		if (next_context == context)
+			bpftime_prepare_tail_call_context(context, ctx);
 		uint64_t retval = 0;
-		int err = prog->bpftime_prog_exec(context, sizeof(context),
-						  &retval);
+		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {
 			SPDLOG_ERROR(
 				"Failed to execute userspace tail call target fd {}",
@@ -1329,6 +1435,60 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 		return ctx->function_ip;
 	return bpftime::attach::current_thread_attach_func_ip;
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+using numa_getcpu_fn = long (*)(unsigned *, unsigned *, void *);
+
+// Walk the dynamic symbol table of the vDSO image the auxiliary vector
+// names. No ELF parsing library, no dlopen(): AT_SYSINFO_EHDR is already
+// mapped into the process, and the walk reads only that mapping.
+static void *find_vdso_symbol(unsigned long image, const char *wanted)
+{
+	const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(image);
+	if (ehdr == nullptr || ehdr->e_ident[EI_MAG0] != ELFMAG0 ||
+	    ehdr->e_ident[EI_MAG1] != ELFMAG1 ||
+	    ehdr->e_ident[EI_MAG2] != ELFMAG2 ||
+	    ehdr->e_ident[EI_MAG3] != ELFMAG3 ||
+	    ehdr->e_shentsize != sizeof(Elf64_Shdr))
+		return nullptr;
+	for (int i = 0; i < ehdr->e_shnum; ++i) {
+		const auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
+			image + ehdr->e_shoff + i * sizeof(Elf64_Shdr));
+		if (shdr->sh_type != SHT_DYNSYM || shdr->sh_link >= ehdr->e_shnum)
+			continue;
+		const auto *strtab = reinterpret_cast<const char *>(
+			image + reinterpret_cast<const Elf64_Shdr *>(
+					image + ehdr->e_shoff +
+					shdr->sh_link * sizeof(Elf64_Shdr))
+					->sh_offset);
+		const auto *sym = reinterpret_cast<const Elf64_Sym *>(image +
+								      shdr->sh_offset);
+		const size_t count = shdr->sh_size / sizeof(Elf64_Sym);
+		for (size_t s = 0; s < count; ++s) {
+			if (sym[s].st_name == 0 || sym[s].st_shndx == SHN_UNDEF)
+				continue;
+			if (strcmp(strtab + sym[s].st_name, wanted) != 0)
+				continue;
+			return reinterpret_cast<void *>(image + sym[s].st_value);
+		}
+	}
+	return nullptr;
+}
+
+// The vDSO entry point, read from the auxiliary vector at helper-group
+// setup. Calling it takes no syscall and no libc call, so the helper keeps
+// the host errno; the mapping lives as long as the process.
+static numa_getcpu_fn numa_getcpu;
+
+static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
+				       uint64_t, uint64_t)
+{
+	unsigned node = 0;
+	if (numa_getcpu)
+		numa_getcpu(nullptr, &node, nullptr);
+	return node;
+}
+#endif
 
 uint64_t bpftime_get_smp_processor_id()
 {
@@ -1844,7 +2004,8 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
-	static const bpftime_helper_group kernel_helper_group = {
+	static const bpftime_helper_group kernel_helper_group = [] {
+	bpftime_helper_group group = {
 		{ { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read,
@@ -1930,6 +2091,12 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_get_current_cgroup_id",
 			    .fn = (void *)bpftime_get_current_cgroup_id } },
 #endif
+		  { BPF_FUNC_get_ns_current_pid_tgid,
+		    bpftime_helper_info{
+			    .index = BPF_FUNC_get_ns_current_pid_tgid,
+			    .name = "bpf_get_ns_current_pid_tgid",
+			    .fn = (void *)bpftime_get_ns_current_pid_tgid,
+		    } },
 		  { BPF_FUNC_get_current_uid_gid,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_current_uid_gid,
@@ -2043,6 +2210,23 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 					 .fn = (void *)bpftime_get_func_ip } } }
 
 	};
+
+#if defined(__linux__) && defined(__x86_64__)
+	// Resolve at program setup from the auxiliary vector, without a
+	// dlopen()/dlclose() pair on the host: AT_SYSINFO_EHDR is the vDSO
+	// image already mapped into the process, so a walk of its dynamic
+	// symbol table is enough. One ELF lookup runs here, never per call.
+	const int saved_errno = errno;
+	numa_getcpu = reinterpret_cast<numa_getcpu_fn>(
+		find_vdso_symbol(getauxval(AT_SYSINFO_EHDR), "__vdso_getcpu"));
+	if (numa_getcpu)
+		group.register_helper({ BPF_FUNC_get_numa_node_id,
+					"bpf_get_numa_node_id",
+					(void *)bpftime_get_numa_node_id });
+	errno = saved_errno;
+#endif
+	return group;
+	}();
 
 	return kernel_helper_group;
 }
