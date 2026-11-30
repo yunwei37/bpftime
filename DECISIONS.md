@@ -2,6 +2,11 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-11-29: helper 80 uses a process-wide cgroup-v2 identity snapshot** (tracking #1083; direction relayed November 30). The maintainer asked:
+  > 这个怎么办? 不能缓存?
+
+  The relayed decision selects the #996 PID-namespace pattern: resolve `/proc/self/cgroup` and the cgroup directory inode on a cold call, publish a process-wide atomic ID, and reset it in the existing atfork child handler. Later calls use the snapshot without filesystem work. Cgroup migration after publication deliberately keeps the parent using its old ID, including per-thread moves; a fork child or new executable starts a new cache; document this difference from the kernel's per-call `task_dfl_cgroup(current)` lookup. Concurrent cold calls may resolve before the first publication, which wins. This permits the cold filesystem work; it adds no per-event syscall, new lock, thread or constructor.
+
 - **2026-11-29: accept MEMLOCK setup for loaders served by the userspace syscall server.** bpftime maps reside in shared memory. A permission-denied current-process MEMLOCK setter is acknowledged in pure userspace mode, with native validation and truthful physical-limit queries. Mixed kernel mode and other resources remain native. The unchanged eCapture release is the integration target.
   > 你要确保这些做好并且部署好, 总之想办法测试
 
