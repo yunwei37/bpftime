@@ -42,6 +42,11 @@ The main runtime API provides C interfaces for:
 - Event attachment: `bpftime_uprobe_create()`, `bpftime_link_create()`
 - Shared memory: `bpftime_initialize_global_shm()`, JSON import/export
 
+Userspace tail calls retain a caller-supplied context larger than 64 bytes,
+including the remaining extent of an interior alias. Targets share that memory,
+so their context writes reach the caller. Short contexts retain the 64-byte
+zero-padded copy; program-built replacement contexts retain their 64-byte copy.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:
@@ -410,3 +415,17 @@ of relying on implicit conversion.
 The syscall server releases its process-local reference mutex before cleaning up
 a rejected update's temporary inner descriptor. Native close can then pass through
 the seccomp notification worker, while the caller receives the update's saved errno.
+
+### MEMLOCK setup for userspace BPF loaders
+
+In pure userspace mode, the syscall server acknowledges a valid current-process
+`prlimit64` / native `setrlimit(RLIMIT_MEMLOCK)` request when the kernel denies it
+with `EPERM`. bpftime maps use shared memory rather than kernel locked memory.
+This lets unchanged loaders such as eCapture v2.12.0 continue past their infinite
+MEMLOCK setup request. The server first invokes the kernel to validate the
+request; malformed inputs retain their errors. It obtains any old-limit output
+through a native query. Queries report the real limit, and a denied raise does
+not increase actual `mlock` privileges. Requests the kernel accepts still take
+effect normally. Other resources, foreign PIDs, disabled emulation and
+`BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
+only MEMLOCK resource requests for this compatibility path.
