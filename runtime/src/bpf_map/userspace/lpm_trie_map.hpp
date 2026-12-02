@@ -29,13 +29,17 @@ struct bpf_lpm_trie_key {
 //
 // Lookups take no lock. A writer publishes a fully built node or unlinks one
 // with a single store, so a reader walking concurrently always sees a
-// well-formed tree. Freed nodes queue in a FIFO ring and are recycled only
-// after every node freed before them, so a value pointer returned by a lookup
-// stays valid until the queue cycles. A lookup notes the ring's free position
-// before the walk; if allocation passed it by the end, a node freed during the
-// walk may have been rewritten, and the lookup retries, returning NULL after a
-// few attempts like a trylock skip. No counter is left half-updated by a dead
-// writer, so no reader ever waits for a repair.
+// well-formed tree. Freed nodes queue in a FIFO ring. Allocation takes the
+// oldest queued slot only once LPM_REUSE_CUSHION later frees queue behind it,
+// and otherwise hands out a never-used slot, so a value pointer returned by a
+// lookup stays valid until the queue cycles by at least a cushion. A lookup
+// notes the ring's free position before the walk; if allocation passed it by
+// the end, a node freed during the walk may have been rewritten, and the
+// lookup retries, returning NULL after a few attempts like a trylock skip. No
+// counter is left half-updated by a dead writer, so no reader ever waits for a
+// repair. Recycling freed slots before faulting virgin ones also keeps the
+// resident tmpfs pool bounded to the live tree plus the cushion of faulted
+// slots instead of growing through the whole preallocated pool under churn.
 //
 // Writes serialize on one robust_shm_recovering_mutex (try_lock on helper
 // paths). A writer that dies at any step leaves the tree intact; it leaks at
@@ -60,8 +64,10 @@ class lpm_trie_map_impl {
 
 	uint32_t _root = NIL;
 	std::atomic<size_t> n_entries{ 0 };
-	// Written only under _write_lock: never-used nodes are handed out first,
-	// then freed ones in FIFO order through the ring.
+	// Written only under _write_lock. A never-used slot goes out while the
+	// ring holds fewer than LPM_REUSE_CUSHION freed slots; once the cushion
+	// is queued, allocations recycle ring slots in FIFO order, so virgin
+	// pages stop being faulted under steady insert/delete churn.
 	uint32_t _fresh = 0;
 	std::atomic<uint64_t> _ring_head{ 0 }, _ring_tail{ 0 };
 	mutable robust_shm_recovering_mutex _write_lock;

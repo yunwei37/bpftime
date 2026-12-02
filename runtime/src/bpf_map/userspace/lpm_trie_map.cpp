@@ -21,7 +21,13 @@ constexpr uint32_t LPM_KEY_SIZE_MIN = sizeof(uint32_t) + LPM_DATA_SIZE_MIN;
 constexpr uint32_t LPM_KEY_SIZE_MAX = sizeof(uint32_t) + LPM_DATA_SIZE_MAX;
 constexpr uint64_t BPF_ANY_FLAG = 0, BPF_NOEXIST_FLAG = 1, BPF_EXIST_FLAG = 2;
 constexpr int LOOKUP_ATTEMPTS = 8;
-
+// A freed slot is recycled only after this many later frees queue behind it
+// in the FIFO ring, so a value pointer a lock-free lookup already holds stays
+// readable well past the walk. It also bounds the resident pool to the live
+// tree plus this cushion of faulted slots instead of the whole preallocated
+// pool under insert/delete churn. Pools smaller than the cushion keep the
+// original virgin-first policy until they are fully used.
+constexpr uint64_t LPM_REUSE_CUSHION = 1024;
 constexpr size_t align8(size_t n) noexcept
 {
 	return (n + 7U) & ~size_t(7U);
@@ -65,12 +71,16 @@ lpm_trie_map_impl::lpm_trie_map_impl(const shm_init_ctx &ctx,
 	_val_off = align8(sizeof(node_hdr) + _data_size);
 	_stride = align8(_val_off + _value_size);
 	_ring_off = size_t(_pool_size) * _stride;
-	_pool.resize(_ring_off + size_t(_pool_size) * sizeof(uint32_t));
+	// Reserve the arena without touching it. tmpfs backs the mapping page
+	// by page on first write, so a value-initializing resize would fault the
+	// whole preallocated pool at creation; reserve only books the capacity
+	// and slots become resident when alloc_node actually hands them out.
+	_pool.reserve(_ring_off + size_t(_pool_size) * sizeof(uint32_t));
 
 	SPDLOG_DEBUG(
 		"LPM Trie constructed: key_size={}, value_size={}, max_entries={}, data_size={}, max_prefixlen={}, pool_bytes={}",
 		_key_size, _value_size, _max_entries, _data_size,
-		_max_prefixlen, _pool.size());
+		_max_prefixlen, _pool.capacity());
 }
 
 lpm_trie_map_impl::~lpm_trie_map_impl()
@@ -122,16 +132,25 @@ const bpf_lpm_trie_key *lpm_trie_map_impl::checked_key(const void *key,
 // store, so a dead writer at most leaks the node it was handling.
 uint32_t lpm_trie_map_impl::alloc_node()
 {
-	if (_fresh < _pool_size)
-		return _fresh++;
 	const uint64_t head = _ring_head.load(std::memory_order_relaxed);
-	if (head == _ring_tail.load(std::memory_order_relaxed))
+	const uint64_t tail = _ring_tail.load(std::memory_order_relaxed);
+	// Recycle a freed slot before touching a virgin one once the FIFO ring
+	// holds a full cushion of slots freed after it. A lookup can only be
+	// standing on a node whose ring position precedes its start tail; the
+	// cushion of later frees guarantees such a node is not the slot handed
+	// out here. Pools smaller than the cushion keep the virgin-first policy
+	// until every slot has been faulted. This keeps the resident tmpfs pool
+	// bounded to the live tree plus the cushion of faulted slots under
+	// prefix churn.
+	if (tail - head < LPM_REUSE_CUSHION && _fresh < _pool_size)
+		return _fresh++;
+	if (head == tail)
 		return NIL;
 	const uint32_t idx = ring()[head % _pool_size];
 	_ring_head.store(head + 1, std::memory_order_relaxed);
-	// A lookup may still stand on this node: order the head move before
-	// the rewrite, so a lookup that reads new contents also sees the move
-	// (see elem_lookup).
+	// A lookup may still stand on this node: order the head move before the
+	// rewrite, so a lookup that reads new contents also sees the move (see
+	// elem_lookup).
 	std::atomic_thread_fence(std::memory_order_release);
 	return idx;
 }
