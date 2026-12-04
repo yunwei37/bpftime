@@ -128,7 +128,7 @@ static int race_case() {
         }
     });
     ready.wait();
-    unsigned cycles = 0, armed_progress = 0, after_detach_errors = 0;
+    unsigned cycles = 0, armed_progress = 0, detached_progress = 0, after_detach_errors = 0;
     int operation_error = 0;
     bpftime::attach::trap::trap_attach_impl engine;
     for (; cycles < 200; ++cycles) {
@@ -146,15 +146,16 @@ static int race_case() {
         if (detached) { operation_error = detached; break; }
         const auto after = hits.load(); const auto completed = calls.load();
         for (unsigned spin=0; spin<100000 && calls < completed+100; ++spin) std::this_thread::yield();
+        if (calls >= completed+100) ++detached_progress;
         if (hits != after || *owned_ret_site != 0xc3) ++after_detach_errors;
     }
     stop = true; for (auto &t : threads) t.join();
     const bool restored = std::memcmp(original, start, size)==0;
     const int protection = protection_at(owned_ret_site);
-    const bool ok = cycles==200 && armed_progress==200 && !operation_error &&
+    const bool ok = cycles==200 && armed_progress==200 && detached_progress==200 && !operation_error &&
         !bad_host && !bad_context && !after_detach_errors && restored && protection==(PROT_READ|PROT_EXEC);
-    std::printf("{\"case\":\"concurrent-arm-disarm\",\"workers\":4,\"cycles\":%u,\"cycles_with_callbacks\":%u,\"completed_positive_calls\":%lu,\"hits\":%u,\"bad_host\":%u,\"bad_context\":%u,\"post_detach_errors\":%u,\"operation_error\":%d,\"bytes_restored\":%s,\"final_protection\":%d,\"accepted\":%s}\n",
-        cycles, armed_progress, calls.load(), hits.load(), bad_host.load(), bad_context.load(),
+    std::printf("{\"case\":\"concurrent-arm-disarm\",\"workers\":4,\"cycles\":%u,\"cycles_with_callbacks\":%u,\"cycles_with_post_detach_progress\":%u,\"completed_positive_calls\":%lu,\"hits\":%u,\"bad_host\":%u,\"bad_context\":%u,\"post_detach_errors\":%u,\"operation_error\":%d,\"bytes_restored\":%s,\"final_protection\":%d,\"accepted\":%s}\n",
+        cycles, armed_progress, detached_progress, calls.load(), hits.load(), bad_host.load(), bad_context.load(),
         after_detach_errors, operation_error, restored?"true":"false", protection, ok?"true":"false");
     return ok ? 0 : 21;
 }
