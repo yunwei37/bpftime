@@ -60,3 +60,17 @@ before returning through older call frames. Exit 77 reports unavailable shadow
 stack, separately from a pass. Any other nonzero exit or signal is a failure.
 These native cases do not establish GoTLS BPF-helper safety, response capture,
 other attach modes or late shared-library injection support.
+
+## Callback cost
+
+Using the same executable, run `bench 1` on CPU 2 and `bench 4` on CPUs 2–5,
+again as an unprivileged user inside `unshare -Ur`. Each process interleaves
+seven native/attached pairs of rounds, with 100 warmup pairs and 100,000 timed
+pairs per worker. Each pair calls the positive and negative target branches;
+only the positive return has a probe. JSON retains every worker timing in
+nanoseconds per pair, validates exact callback counts, and checks host/context
+errors and byte restoration. Thread setup, warmup, attach and detach are outside
+the timed interval. The attached callback validates registers and increments a
+shared atomic counter; multiworker results include that fixture contention.
+This compares an uninstrumented native baseline with a native trap callback.
+It does not compare two production backends or measure an eCapture BPF program.

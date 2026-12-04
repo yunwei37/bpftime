@@ -2,6 +2,7 @@
 #include "trap_uprobe_attach_impl.hpp"
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -204,7 +205,64 @@ static int cet_case() {
         bad_host.load(), bad_context.load(), int(forwarded), *owned_ret_site==0xc3?"true":"false", ok?"true":"false");
     return ok ? 0 : 24;
 }
+static int benchmark_case(unsigned workers) {
+    if (workers!=1 && workers!=4) return 25;
+    constexpr unsigned rounds=7, iterations=100000, warmup=100;
+    const auto *begin=reinterpret_cast<unsigned char *>(owned_target);
+    const auto size=owned_target_end-begin;
+    unsigned char original[64];
+    if (size>sizeof original) return 25;
+    std::memcpy(original, begin, size);
+    double timings[rounds][2][4]{};
+    bool counts_ok=true;
+    bpftime::attach::trap::trap_attach_impl engine;
+    for (unsigned round=0; round<rounds; ++round) {
+        for (unsigned phase=0; phase<2; ++phase) {
+            int id=-1; const auto before=hits.load();
+            if (phase) {
+                id=engine.create_uprobe_at(owned_ret_site, [](const bpftime::pt_regs &r) {
+                    ++hits;
+                    if (r.ax!=7 || r.ip!=reinterpret_cast<uintptr_t>(owned_ret_site) || !(r.flags&1)) ++bad_context;
+                    errno=EBUSY;
+                });
+                if (id<0) return 25;
+            }
+            std::latch ready(workers), start(1);
+            std::vector<std::thread> threads;
+            for (unsigned i=0; i<workers; ++i) threads.emplace_back([&, i] {
+                exercise(warmup); ready.count_down(); start.wait();
+                const auto t0=std::chrono::steady_clock::now();
+                exercise(iterations);
+                const auto t1=std::chrono::steady_clock::now();
+                timings[round][phase][i]=std::chrono::duration<double, std::nano>(t1-t0).count()/iterations;
+            });
+            ready.wait(); start.count_down();
+            for (auto &thread : threads) thread.join();
+            if (phase && engine.detach_by_id(id)) return 25;
+            counts_ok &= hits-before==(phase ? workers*(iterations+warmup) : 0);
+            const auto after=hits.load(); exercise(10); counts_ok &= hits==after;
+        }
+    }
+    const bool restored=std::memcmp(original, begin, size)==0;
+    const bool ok=counts_ok && restored && !bad_host && !bad_context &&
+        protection_at(owned_ret_site)==(PROT_READ|PROT_EXEC);
+    std::printf("{\"case\":\"native-callback-cost\",\"workers\":%u,\"iterations_per_worker\":%u,\"warmup_pairs\":%u,\"calls_per_pair\":2,\"hits\":%u,\"expected_hits\":%u,\"bad_host\":%u,\"bad_context\":%u,\"bytes_restored\":%s,\"accepted\":%s,\"rounds\":[",
+        workers, iterations, warmup, hits.load(), rounds*workers*(iterations+warmup),
+        bad_host.load(), bad_context.load(), restored?"true":"false", ok?"true":"false");
+    for (unsigned round=0; round<rounds; ++round) {
+        std::printf("%s{", round?",":"");
+        for (unsigned phase=0; phase<2; ++phase) {
+            std::printf("%s\"%s_ns_per_pair\":[", phase?",":"", phase?"attached":"native");
+            for (unsigned i=0; i<workers; ++i) std::printf("%s%.6f", i?",":"", timings[round][phase][i]);
+            std::printf("]");
+        }
+        std::printf("}");
+    }
+    std::printf("]}\n");
+    return ok ? 0 : 26;
+}
 int main(int argc, char **argv) {
+    if (argc==3 && std::string(argv[1])=="bench") return benchmark_case(unsigned(std::stoul(argv[2])));
     if (argc==2 && std::string(argv[1])=="race") return race_case();
     if (argc==2 && std::string(argv[1])=="cet") return cet_case();
     if (argc == 3 && std::string(argv[1]) == "fault") return permission_case(argv[2]);
