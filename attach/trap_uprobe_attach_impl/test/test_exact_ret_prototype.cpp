@@ -111,7 +111,101 @@ static void exercise(unsigned iterations) {
         }
     }
 }
+static int race_case() {
+    const auto *start = reinterpret_cast<unsigned char *>(owned_target);
+    const auto size = owned_target_end - start;
+    unsigned char original[64];
+    if (size > sizeof original) return 20;
+    std::memcpy(original, start, size);
+    std::atomic<bool> stop{};
+    std::atomic<unsigned long> calls{};
+    std::latch ready(4);
+    std::vector<std::thread> threads;
+    for (unsigned i=0; i<4; ++i) threads.emplace_back([&] {
+        exercise(10); ready.count_down();
+        while (!stop.load(std::memory_order_relaxed)) {
+            exercise(1); calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    ready.wait();
+    unsigned cycles = 0, armed_progress = 0, after_detach_errors = 0;
+    int operation_error = 0;
+    bpftime::attach::trap::trap_attach_impl engine;
+    for (; cycles < 200; ++cycles) {
+        const unsigned before = hits.load();
+        const int id = engine.create_uprobe_at(owned_ret_site, [](const bpftime::pt_regs &r) {
+            hits.fetch_add(1, std::memory_order_relaxed);
+            if (r.ax != 7 || r.ip != reinterpret_cast<uintptr_t>(owned_ret_site) || !(r.flags & 1))
+                bad_context.fetch_add(1, std::memory_order_relaxed);
+            errno = EBUSY;
+        });
+        if (id < 0) { operation_error = id; break; }
+        for (unsigned spin=0; spin<100000 && hits==before; ++spin) std::this_thread::yield();
+        if (hits > before) ++armed_progress;
+        const int detached = engine.detach_by_id(id);
+        if (detached) { operation_error = detached; break; }
+        const auto after = hits.load(); const auto completed = calls.load();
+        for (unsigned spin=0; spin<100000 && calls < completed+100; ++spin) std::this_thread::yield();
+        if (hits != after || *owned_ret_site != 0xc3) ++after_detach_errors;
+    }
+    stop = true; for (auto &t : threads) t.join();
+    const bool restored = std::memcmp(original, start, size)==0;
+    const int protection = protection_at(owned_ret_site);
+    const bool ok = cycles==200 && armed_progress==200 && !operation_error &&
+        !bad_host && !bad_context && !after_detach_errors && restored && protection==(PROT_READ|PROT_EXEC);
+    std::printf("{\"case\":\"concurrent-arm-disarm\",\"workers\":4,\"cycles\":%u,\"cycles_with_callbacks\":%u,\"completed_positive_calls\":%lu,\"hits\":%u,\"bad_host\":%u,\"bad_context\":%u,\"post_detach_errors\":%u,\"operation_error\":%d,\"bytes_restored\":%s,\"final_protection\":%d,\"accepted\":%s}\n",
+        cycles, armed_progress, calls.load(), hits.load(), bad_host.load(), bad_context.load(),
+        after_detach_errors, operation_error, restored?"true":"false", protection, ok?"true":"false");
+    return ok ? 0 : 21;
+}
+// Inline the enable/disable syscalls: returning from a wrapper that enabled
+// shadow stack would return through a CALL made before that stack existed.
+__attribute__((always_inline)) static inline long shadow_stack_control(long operation) {
+    long result;
+    asm volatile("syscall" : "=a"(result) : "0"(SYS_arch_prctl), "D"(operation), "S"(1L)
+        : "rcx", "r11", "memory");
+    return result;
+}
+static int cet_case() {
+    struct sigaction old{}, host{}; host.sa_handler=previous; sigemptyset(&host.sa_mask);
+    if (sigaction(SIGTRAP, &host, &old)) return 22;
+    bpftime::attach::trap::trap_attach_impl engine;
+    const int id=engine.create_uprobe_at(owned_ret_site, [](const bpftime::pt_regs &r) {
+        ++hits;
+        if (r.ax!=7 || r.ip!=reinterpret_cast<uintptr_t>(owned_ret_site) || !(r.flags&1)) ++bad_context;
+        errno=EBUSY;
+    });
+    if (id<0) return 23;
+    const long enabled=shadow_stack_control(0x5001);
+    if (enabled) {
+        engine.detach_by_id(id); sigaction(SIGTRAP, &old, nullptr);
+        std::printf("{\"case\":\"shadow-stack\",\"enable_result\":%ld,\"accepted\":false}\n", enabled);
+        return 77;
+    }
+    unsigned long active=0, inactive=~0UL;
+    const long active_query=syscall(SYS_arch_prctl, 0x5005, &active);
+    bool proc_enabled=false;
+    if (FILE *f=std::fopen("/proc/thread-self/status", "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof line, f))
+            if (std::strncmp(line, "x86_Thread_features:", 20)==0 && std::strstr(line, "shstk")) proc_enabled=true;
+        std::fclose(f);
+    }
+    if (active_query==0 && (active&1)) { exercise(1000); raise(SIGTRAP); }
+    const long disabled=shadow_stack_control(0x5002);
+    const long inactive_query=syscall(SYS_arch_prctl, 0x5005, &inactive);
+    const int detached=engine.detach_by_id(id); sigaction(SIGTRAP, &old, nullptr);
+    const bool ok=active_query==0 && (active&1) && proc_enabled && !disabled &&
+        inactive_query==0 && inactive==0 && detached==0 && *owned_ret_site==0xc3 &&
+        hits==1000 && !bad_host && !bad_context && forwarded==1;
+    std::printf("{\"case\":\"shadow-stack\",\"enable_result\":%ld,\"active_status\":%lu,\"proc_shstk\":%s,\"disable_result\":%ld,\"final_status\":%lu,\"hits\":%u,\"bad_host\":%u,\"bad_context\":%u,\"forwarded\":%d,\"bytes_restored\":%s,\"accepted\":%s}\n",
+        enabled, active, proc_enabled?"true":"false", disabled, inactive, hits.load(),
+        bad_host.load(), bad_context.load(), int(forwarded), *owned_ret_site==0xc3?"true":"false", ok?"true":"false");
+    return ok ? 0 : 24;
+}
 int main(int argc, char **argv) {
+    if (argc==2 && std::string(argv[1])=="race") return race_case();
+    if (argc==2 && std::string(argv[1])=="cet") return cet_case();
     if (argc == 3 && std::string(argv[1]) == "fault") return permission_case(argv[2]);
     const unsigned workers = argc > 1 ? unsigned(std::stoul(argv[1])) : 1;
     const bool late = argc > 2 && std::string(argv[2]) == "late";
