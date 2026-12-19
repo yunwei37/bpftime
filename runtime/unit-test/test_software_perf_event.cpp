@@ -1291,3 +1291,85 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 }
 
 #endif
+
+#if defined(__linux__)
+// A process that cannot map a ring sized in SHM (here: unlinked before its
+// first touch) drops records and never recreates the live ring.
+TEST_CASE("Software perf event drops output when its ring cannot be mapped",
+	  "[perf_event][software_perf_event]")
+{
+	const std::string name =
+		"PerfUnmappableTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	auto *perf = shm.construct<bpftime::software_perf_event_data>(
+		"perf")(0, 0, 0, name.c_str(), 0);
+	const size_t ring = getpagesize() + 64 * 1024;
+	REQUIRE(perf->ensure_mmap_buffer(ring) != nullptr);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		auto &buf = perf->consumer_buffer;
+		bpftime::shm_region_detach(&buf, buf.region_name);
+		event_payload p{ 1, 1 };
+		int err = 0;
+		const bool ok =
+			perf->output_data(&p, sizeof(p)) == 0 &&
+			perf->pending_lost_records() == 1 &&
+			!perf->has_data() &&
+			perf->ensure_mmap_buffer(ring, &err) == nullptr &&
+			err == -ENOMEM;
+		_exit(ok ? 0 : 1);
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+// Racing first touches of the same rings must never unmap a mapping another
+// thread is already reading through.
+TEST_CASE("Software perf event first touch is safe across racing threads",
+	  "[perf_event][software_perf_event]")
+{
+	const std::string name =
+		"PerfFirstTouchRaceTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, name.c_str(), 4 << 20);
+	constexpr uint32_t nr_rings = 32;
+	std::vector<bpftime::software_perf_event_data *> rings;
+	for (uint32_t i = 0; i < nr_rings; ++i) {
+		rings.push_back(
+			shm.construct<bpftime::software_perf_event_data>(
+				boost::interprocess::anonymous_instance)(
+				0, 0, 0, name.c_str(), i));
+		REQUIRE(rings.back()->ensure_mmap_buffer(2 * getpagesize()) !=
+			nullptr);
+	}
+	for (int round = 0; round < 500; ++round) {
+		// Forget this process's mappings (files stay) so every ring is
+		// first-touched again by the racing threads.
+		for (auto *r : rings)
+			bpftime::shm_region_detach(&r->consumer_buffer,
+						   nullptr);
+		std::atomic<bool> go{ false };
+		std::atomic<uint32_t> nonempty{ 0 };
+		std::vector<std::thread> threads;
+		for (uint32_t t = 0; t < 16; ++t)
+			threads.emplace_back([&, t] {
+				while (!go.load(std::memory_order_acquire))
+					;
+				for (uint32_t i = 0; i < nr_rings; ++i)
+					if (rings[(i + t) % nr_rings]
+						    ->has_data())
+						nonempty.fetch_add(1);
+			});
+		go.store(true, std::memory_order_release);
+		for (auto &th : threads)
+			th.join();
+		REQUIRE(nonempty.load() == 0);
+	}
+}
+#endif

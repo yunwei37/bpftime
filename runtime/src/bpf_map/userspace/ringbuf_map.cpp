@@ -43,9 +43,8 @@ ringbuf_map_impl::ringbuf_map_impl(uint32_t max_ent_, const char *base_name,
 				   uint32_t id)
 	: max_ent(max_ent_)
 {
-	if (shm_region_build_name(region_name, sizeof(region_name),
-				 base_name, "rb", id) == 0)
-		region_hash = shm_region_fnv1a(region_name);
+	(void)shm_region_build_name(region_name, sizeof(region_name), base_name,
+				    "rb", id);
 }
 
 ringbuf_map_impl::~ringbuf_map_impl()
@@ -57,14 +56,16 @@ int ringbuf_map_impl::attach_region() noexcept
 {
 	if (region_name[0] == '\0')
 		return -EINVAL;
-	return shm_region_attach(this, region_name, required_bytes(max_ent),
-				 true);
+	int err = 0;
+	(void)shm_region_attach(this, region_name, required_bytes(max_ent),
+				true, &region_stamp, &err);
+	return err;
 }
 
 ringbuf_map_impl::ring_view ringbuf_map_impl::ring_layout() const noexcept
 {
 	auto *base = static_cast<uint8_t *>(shm_region_get_or_open(
-		this, region_name, region_hash, required_bytes(max_ent)));
+		this, region_name, region_stamp, required_bytes(max_ent)));
 	const size_t page_size = static_cast<size_t>(getpagesize());
 	if (base == nullptr)
 		return { nullptr, nullptr, nullptr };

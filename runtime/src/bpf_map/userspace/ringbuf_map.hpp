@@ -20,8 +20,9 @@ class ringbuf_map_impl
 {
 	uint32_t max_ent = 0;
 	char region_name[SHM_REGION_NAME_CAP] = {};
-	// FNV-1a of region_name, computed once for the hot mapping lookup.
-	uint32_t region_hash = 0;
+	// Inode of the segment attach_region() created; a process-local mapping
+	// is reused only for this exact creation.
+	uint64_t region_stamp = 0;
 	// Self-healing robust mutex: a producer killed mid-reserve recovers via
 	// EOWNERDEAD without poisoning the ring.
 	mutable robust_shm_recovering_mutex reserve_lock;

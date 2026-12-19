@@ -6,6 +6,7 @@
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpftime_shm_region.hpp"
 #include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -417,6 +418,14 @@ static bool has_other_alive_syscall_server(pid_t skip_pid) noexcept
 	return !snapshot_ok || has_alive;
 }
 
+// Remove the managed segment and the per-object flat segments (ringbuf/perf
+// buffers) of the same session, so neither is left behind in /dev/shm.
+static void remove_session_shm(const char *name) noexcept
+{
+	bpftime::shm_region_sweep_base(name);
+	boost::interprocess::shared_memory_object::remove(name);
+}
+
 static void remove_syscall_server_global_shm() noexcept
 {
 	if (startup_state().shm_name.empty()) {
@@ -429,8 +438,7 @@ static void remove_syscall_server_global_shm() noexcept
 	if (!bpftime_global_shm_is_initialized()) {
 		if (startup_state().owns_shm &&
 		    getpid() == startup_state().owner_pid) {
-			boost::interprocess::shared_memory_object::remove(
-				startup_state().shm_name.c_str());
+			remove_session_shm(startup_state().shm_name.c_str());
 		}
 		return;
 	}
@@ -463,8 +471,7 @@ static void remove_syscall_server_global_shm() noexcept
 	if (!agent_snapshot_ok || has_alive_agent) {
 		return;
 	}
-	boost::interprocess::shared_memory_object::remove(
-		startup_state().shm_name.c_str());
+	remove_session_shm(startup_state().shm_name.c_str());
 }
 
 // 1 = created the segment, 0 = attached to an existing one, negative = error.
@@ -485,7 +492,7 @@ static int initialize_global_shm_with_ownership()
 			SPDLOG_ERROR("Failed to initialize shared memory: {}",
 				     error.what());
 			if (mode == shm_open_type::SHM_CREATE_ONLY)
-				boost::interprocess::shared_memory_object::remove(
+				remove_session_shm(
 					startup_state().shm_name.c_str());
 			return -EIO;
 		}

@@ -73,8 +73,9 @@ struct software_perf_event_buffer {
 	// Deterministic name of the per-object flat POSIX segment; empty in
 	// plain-buffer unit-test mode.
 	char region_name[SHM_REGION_NAME_CAP] = {};
-	// FNV-1a of region_name, computed once for the hot mapping lookup.
-	uint32_t region_hash = 0;
+	// Inode of the segment ensure_mmap_buffer() created; a process-local
+	// mapping is reused only for this exact creation.
+	uint64_t region_stamp = 0;
 
 	software_perf_event_buffer(int pagesize, const char *base_name,
 				  uint32_t id);
@@ -96,7 +97,8 @@ struct software_perf_event_buffer {
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
-	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	void write_wrapped(uint8_t *base, uint64_t offset, const void *src,
+			   size_t size);
 };
 
 struct software_perf_event_data {

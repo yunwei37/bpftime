@@ -954,6 +954,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_DEBUG(
 			"start: bpftime_shm for server setup for memory size {}",
 			memory_size);
+		// Also drop per-object segments a crashed session left behind.
+		shm_region_sweep_base(shm_name);
 		boost::interprocess::shared_memory_object::remove(shm_name);
 		// create the shm
 		SPDLOG_DEBUG(

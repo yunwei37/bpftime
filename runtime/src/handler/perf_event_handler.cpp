@@ -131,9 +131,8 @@ software_perf_event_buffer::software_perf_event_buffer(int pagesize_,
 						       uint32_t id)
 	: pagesize(pagesize_), buf_size(0)
 {
-	if (shm_region_build_name(region_name, sizeof(region_name),
-				 base_name, "pf", id) == 0)
-		region_hash = shm_region_fnv1a(region_name);
+	(void)shm_region_build_name(region_name, sizeof(region_name), base_name,
+				    "pf", id);
 }
 
 software_perf_event_buffer::~software_perf_event_buffer()
@@ -148,7 +147,7 @@ uint8_t *software_perf_event_buffer::local_base() const
 	if (buf_size == 0)
 		return nullptr;
 	return static_cast<uint8_t *>(shm_region_get_or_open(
-		this, region_name, region_hash, buf_size));
+		this, region_name, region_stamp, buf_size));
 }
 
 const perf_event_mmap_page &
@@ -164,10 +163,10 @@ perf_event_mmap_page &software_perf_event_buffer::get_header_ref()
 
 bool software_perf_event_buffer::has_data() const
 {
-	if (buf_size <= static_cast<size_t>(pagesize) ||
-	    local_base() == nullptr || mmap_size() == 0)
+	const uint8_t *base = mmap_size() > 0 ? local_base() : nullptr;
+	if (base == nullptr)
 		return false;
-	auto &ref = get_header_ref_const();
+	auto &ref = *reinterpret_cast<const perf_event_mmap_page *>(base);
 	return smp_load_acquire_u64(&ref.data_tail) !=
 	       smp_load_acquire_u64(&ref.data_head);
 }
@@ -176,14 +175,15 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 						     int *err_out)
 {
 	const size_t page_size = static_cast<size_t>(pagesize);
-	if (auto *existing = local_base();
-	    existing != nullptr && buf_size > page_size) {
-		if (buffer_size <= buf_size)
+	if (buf_size > page_size) {
+		// Never recreate or relocate a live ring; doing so would
+		// invalidate pointers already held by consumers. A process that
+		// cannot map it fails instead of replacing it.
+		auto *existing = local_base();
+		if (existing != nullptr && buffer_size <= buf_size)
 			return existing;
-		// Never relocate a live mapped ring; doing so would invalidate
-		// pointers already held by consumers.
 		if (err_out)
-			*err_out = -EINVAL;
+			*err_out = existing == nullptr ? -ENOMEM : -EINVAL;
 		return nullptr;
 	}
 	if (buffer_size <= page_size ||
@@ -201,16 +201,16 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 	}
 	// Crash-safe one-time creation: ftruncate gives a zeroed flat segment,
 	// so a SIGKILLed holder never leaves a dangling allocation.
-	const int rc = shm_region_attach(this, region_name, buffer_size, true);
-	if (rc != 0) {
+	int rc = 0;
+	auto *raw = static_cast<uint8_t *>(shm_region_attach(
+		this, region_name, buffer_size, true, &region_stamp, &rc));
+	if (raw == nullptr) {
 		SPDLOG_ERROR("Unable to create {}-byte perf buffer: {}",
 			     buffer_size, rc);
 		if (err_out)
 			*err_out = rc;
 		return nullptr;
 	}
-	auto *raw = static_cast<uint8_t *>(
-		shm_region_cache_get(this, region_hash));
 	auto *hdr = static_cast<perf_event_mmap_page *>(
 		static_cast<void *>(raw));
 	hdr->data_offset = static_cast<uint64_t>(page_size);
@@ -240,7 +240,13 @@ bool software_perf_event_buffer::append_record_parts(const void *first,
 	if (mmap_size() == 0 || record_size > mmap_size()) {
 		return false;
 	}
-	auto &header = get_header_ref();
+	// The size lives in SHM, but this process may have failed to map the
+	// segment (shm_open/mmap failure, unlinked region, full cache): drop.
+	uint8_t *base = local_base();
+	if (base == nullptr) {
+		return false;
+	}
+	auto &header = *reinterpret_cast<perf_event_mmap_page *>(base);
 	uint64_t data_head = smp_load_acquire_u64(&header.data_head);
 	uint64_t data_tail = smp_load_acquire_u64(&header.data_tail);
 	const uint64_t used_size = data_head - data_tail;
@@ -259,17 +265,17 @@ bool software_perf_event_buffer::append_record_parts(const void *first,
 		return false;
 	}
 
-	write_wrapped(data_head, first, first_size);
+	write_wrapped(base, data_head, first, first_size);
 	if (second_size > 0) {
-		write_wrapped(data_head + first_size, second, second_size);
+		write_wrapped(base, data_head + first_size, second,
+			      second_size);
 	}
 	uint64_t new_head = data_head + record_size;
 	smp_store_release_u64(&header.data_head, new_head);
 	SPDLOG_DEBUG(
 		"Perf record of size {} outputed at head {}; new_head={} addr={:x}; available_size={}",
 		record_size, data_head, new_head,
-		(uintptr_t)(local_base() + pagesize +
-			    (data_head & (mmap_size() - 1))),
+		(uintptr_t)(base + pagesize + (data_head & (mmap_size() - 1))),
 		available_size);
 	return true;
 }
@@ -318,10 +324,10 @@ int software_perf_event_buffer::output_data(const void *buf, size_t size,
 	return 0;
 }
 
-void software_perf_event_buffer::write_wrapped(uint64_t offset,
+void software_perf_event_buffer::write_wrapped(uint8_t *base, uint64_t offset,
 					       const void *src, size_t size)
 {
-	uint8_t *base_addr = local_base() + pagesize;
+	uint8_t *base_addr = base + pagesize;
 	uint8_t *copy_start = base_addr + (offset & (mmap_size() - 1));
 	if (size + copy_start <= base_addr + mmap_size()) {
 		memcpy(copy_start, src, size);
