@@ -555,8 +555,20 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 				max_entries);
 			return -EINVAL;
 		}
-		return make_impl.template operator()<ringbuf_map_impl>(
-			max_entries, memory);
+		int rc = make_impl.template operator()<ringbuf_map_impl>(
+			max_entries, get_global_shm_name(),
+			static_cast<uint32_t>(id));
+		if (rc != 0)
+			return rc;
+		// Create the flat segment explicitly so an shm_open/mmap
+		// failure rolls the handler slot back before it is visible.
+		rc = static_cast<ringbuf_map_impl *>(map_impl_ptr.get())
+			       ->attach_region();
+		if (rc != 0) {
+			map_free(memory);
+			return rc;
+		}
+		return 0;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
 		if (key_size != 4 || value_size != 4)

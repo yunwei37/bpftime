@@ -8,13 +8,13 @@
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/string.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
+#include <bpftime_shm_region.hpp>
 #if __linux__
 #include "linux/perf_event.h"
 #endif
@@ -68,14 +68,16 @@ at the head, if the remaining buffer space at the tail is not enough
 */
 
 struct software_perf_event_buffer {
-	using segment_manager =
-		boost::interprocess::managed_shared_memory::segment_manager;
 	int pagesize;
-	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
-	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
 	size_t buf_size = 0;
+	// Deterministic name of the per-object flat POSIX segment; empty in
+	// plain-buffer unit-test mode.
+	char region_name[SHM_REGION_NAME_CAP] = {};
+	// FNV-1a of region_name, computed once for the hot mapping lookup.
+	uint32_t region_hash = 0;
 
-	software_perf_event_buffer(int pagesize, segment_manager *manager);
+	software_perf_event_buffer(int pagesize, const char *base_name,
+				  uint32_t id);
 	~software_perf_event_buffer();
 	software_perf_event_buffer(const software_perf_event_buffer &) = delete;
 	software_perf_event_buffer &
@@ -89,6 +91,8 @@ struct software_perf_event_buffer {
 	bool has_data() const;
 
     private:
+	// Process-local mapping of the flat segment.
+	uint8_t *local_base() const;
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
@@ -107,17 +111,16 @@ struct software_perf_event_data {
 	int target_pid = -1;
 	int pagesize;
 	software_perf_event_buffer consumer_buffer;
-	// Published once with release semantics after buf_ptr is allocated;
-	// once true, the ring never relocates, so has_data()/mmap_size() and
-	// post-init ensure_mmap_buffer() are completely lock-free.
+	// Published once with release semantics after the flat segment is
+	// created; once true, the ring never relocates, so has_data()/
+	// mmap_size() and post-init ensure_mmap_buffer() are lock-free.
 	std::atomic<bool> buffer_ready{ false };
 	std::atomic<uint64_t> lost_records{ 0 };
-	// Self-healing lock serializing first-time ring allocation and
+	// Self-healing lock serializing first-time ring creation and
 	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
-	software_perf_event_data(
-		int cpu, int64_t config, int32_t sample_type,
-		boost::interprocess::managed_shared_memory &memory);
+	software_perf_event_data(int cpu, int64_t config, int32_t sample_type,
+				 const char *base_name, uint32_t id);
 	~software_perf_event_data();
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
@@ -212,7 +215,8 @@ struct bpf_perf_event_handler {
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
 			       boost::interprocess::managed_shared_memory &mem);
 	// create software perf event
-	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
+	bpf_perf_event_handler(uint32_t id, int cpu, int32_t sample_type,
+			       int64_t config, const char *base_name,
 			       boost::interprocess::managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,

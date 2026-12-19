@@ -88,6 +88,9 @@ extern "C" bool bpftime_global_shm_is_initialized()
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
+	// Unlink every per-object flat segment of this session as well, so a
+	// removed or recreated tracing session leaves no stale /dev/shm files.
+	shm_region_sweep_base(get_global_shm_name());
 	if (boost::interprocess::shared_memory_object::remove(
 		    get_global_shm_name()) != false) {
 		SPDLOG_INFO("Global shm removed");
@@ -390,10 +393,12 @@ int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
 	return set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd,
-					    bpftime::bpf_perf_event_handler(
-						    cpu, sample_type, config, segment),
-					    segment);
+		return manager->set_handler(
+			fd,
+			bpftime::bpf_perf_event_handler(
+				static_cast<uint32_t>(fd), cpu, sample_type,
+				config, get_global_shm_name(), segment),
+			segment);
 	});
 }
 

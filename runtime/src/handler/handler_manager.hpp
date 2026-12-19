@@ -20,6 +20,7 @@
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <boost/interprocess/containers/string.hpp>
 #include <bpftime_shm.hpp>
+#include <bpftime_shm_region.hpp>
 #include <handler/link_handler.hpp>
 #include <handler/prog_handler.hpp>
 #include <handler/map_handler.hpp>
@@ -56,20 +57,35 @@ inline const char *get_global_shm_name()
 }
 
 struct shm_remove {
+	// Managed-segment names in tests are short; keep a copy so the
+	// destructor removes the same named segment the constructor did.
+	static constexpr size_t shm_remove_name_cap = 128;
+	char stored_name[shm_remove_name_cap] = {};
+
+	// Remove the managed segment and every per-object flat POSIX segment
+	// derived from it, so a removed session leaves no stale /dev/shm files.
+	static void remove_named(const char *name)
+	{
+		// Also unlink the per-object flat POSIX segments derived from
+		// this segment so a removed session leaves no stale files.
+		shm_region_sweep_base(name);
+		boost::interprocess::shared_memory_object::remove(name);
+	}
 	shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			get_global_shm_name());
+		(void)snprintf(stored_name, sizeof(stored_name), "%s",
+			       get_global_shm_name());
+		remove_named(stored_name);
 	}
 	shm_remove(const char *name)
 	{
-		boost::interprocess::shared_memory_object::remove(name);
+		(void)snprintf(stored_name, sizeof(stored_name), "%s", name);
+		remove_named(stored_name);
 	}
 	~shm_remove()
 	{
-		SPDLOG_INFO("Destroy shm {}", get_global_shm_name());
-		boost::interprocess::shared_memory_object::remove(
-			get_global_shm_name());
+		SPDLOG_INFO("Destroy shm {}", stored_name);
+		remove_named(stored_name);
 	}
 };
 
