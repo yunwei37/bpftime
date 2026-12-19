@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: approve the lock-free per-slot seqlock for the process-local `shm_region` mapping cache and the inode creation stamp in the shared object** (#1436).
+
+  > 我就是maintainer，你可以直接让我决定
+
+  - **Maintainer's choice**: selected the option "Approve seqlock + inode (Recommended)" when asked to approve, as a new synchronization mechanism, the lock-free seqlock mapping cache and the segment-inode stamp that #1436 adds to the per-object shm regions.
+  - **Seqlock cache** (`runtime/include/bpftime_shm_region.hpp`): `g_shm_region_cache` is a fixed-size, zero-heap, process-local table. A writer takes a slot by CAS of its `seq` from even to odd, rewrites it and publishes `seq + 2`; readers never block and skip a slot whose `seq` is odd or changed. A thread that loses the race to publish the same creation unmaps only its own fresh, never-shared mapping and uses the winner's; a published mapping is unmapped only by its owner's detach or when its stamp is stale. It adds no lock, no wait and nothing to `runtime/include/robust_shm_mutex.hpp`, and it belongs in the L0 (lock-free atomics / fixed arrays / seqlock) layer of the 2026-11-26 lock inventory, next to the `epoch_state` seqlock.
+  - **Inode creation stamp**: the creator stores the segment's `st_ino` in the shared object, and the cache is keyed by (owner, stamp), so a mapping is reused only for the creation it was made for; a process that opens the segment checks the inode with `fstat`, so a stale mapping left by a destroyed object at a reused address or a recreated segment name is never used.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?
