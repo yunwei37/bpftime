@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <linux/bpf.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -218,6 +219,38 @@ TEST_CASE("unhandled raw tracepoints pass through",
 		open_raw_tracepoint(ctx, "bpftime_unknown_event"));
 }
 
+TEST_CASE("unhandled events keep native dispatch for non-bpftime fds",
+	  "[syscall-server][system-analysis]")
+{
+	shm_test_fixture fixture;
+	clear_analysis_env();
+	syscall_context ctx;
+	prime_syscall_startup(ctx);
+
+	union bpf_attr attr{};
+	attr.raw_tracepoint.name =
+		reinterpret_cast<uint64_t>("bpftime_unknown_event");
+	// Descriptors the emulator does not own must reach the native bpf
+	// syscall for an event it does not handle, instead of receiving a
+	// synthesized error from program-fd validation. The kernel rejects
+	// the unknown name with EINVAL (EPERM on unprivileged runners),
+	// never the emulator's EBADF.
+	attr.raw_tracepoint.prog_fd = UINT32_MAX;
+	errno = 0;
+	REQUIRE(ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
+				  sizeof(attr)) == -1);
+	REQUIRE((errno == EPERM || errno == EINVAL));
+
+	int ordinary = open("/dev/null", O_RDONLY);
+	REQUIRE(ordinary >= 0);
+	attr.raw_tracepoint.prog_fd = (uint32_t)ordinary;
+	errno = 0;
+	REQUIRE(ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
+				  sizeof(attr)) == -1);
+	REQUIRE((errno == EPERM || errno == EINVAL));
+	close(ordinary);
+}
+
 TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
 	  "[syscall-server][system-analysis]")
 {
@@ -311,7 +344,10 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 	constexpr uint64_t raw_link_cookie = 0x5a17c0001ULL;
 	int maps[2], links[2], prog = -1;
 	union bpf_attr attr{};
-	attr.raw_tracepoint.prog_fd = UINT32_MAX;
+	attr.raw_tracepoint = {
+		.name = reinterpret_cast<uint64_t>("sys_enter"),
+		.prog_fd = UINT32_MAX,
+	};
 	REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
 				     sizeof(attr)) == -1);
 	REQUIRE(errno == EBADF);
