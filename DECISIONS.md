@@ -5,14 +5,7 @@
 > 必须是原话，不允许非原话写，上下文你可以补充 context
 
 Every entry quotes the human author or maintainer verbatim in a `>`
-blockquote immediately after its `- **2026-12-20: implement native exact-C3 sites in the existing trap module** (#1083; successor to closed #1095).
-
-  > the native exact-C3 Ready PR and the direct consumer-ring Ready PR
-
-  Context: the operator requested concrete successors after closing the proposal drafts. The direct consumer-ring change already landed in #1272. The x86-64 module accepts ordinary uprobes only at a single-byte C3, executing RET natively from the existing out-of-line slot. Return-address hijacking and overrides stay rejected; automatic Frida fallback and expanded signal helper admission are separate changes. No lock, shared-memory layout or callback allocation is added.
-
-
-- **YYYY-MM-DD: ...**` title line, before
+blockquote immediately after its `- **YYYY-MM-DD: ...**` title line, before
 any context or follow-up bullets. AI summaries, paraphrases, or automated
 closing comments are forbidden; optional technical context may follow after
 the blockquote. This is enforced by
